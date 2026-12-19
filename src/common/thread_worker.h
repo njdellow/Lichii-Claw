@@ -82,7 +82,15 @@ public:
                     }
                     // Draining an executed task includes releasing its captured resources.
                     task = {};
-                    ++work_done;
+                    // Synchronise completion publication with the drain predicate mutex.
+                    bool drained;
+                    {
+                        std::scoped_lock lock{queue_mutex};
+                        drained = ++work_done == work_scheduled;
+                    }
+                    if (drained) {
+                        wait_condition.notify_all();
+                    }
                 }
             }
             {
