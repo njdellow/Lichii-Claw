@@ -1474,11 +1474,39 @@ PipelineCache::PipelineCache(Tegra::MaxwellDeviceMemoryManager& device_memory_,
     dynamic_features.has_provoking_vertex_tf_preserve =
         device.SupportsTransformFeedbackProvokingVertexPreservation();
 
-    const size_t cpu_threads = GetTotalPipelineWorkers();
-    const size_t driver_threads =
+    size_t cpu_threads = GetTotalPipelineWorkers();
+    size_t driver_threads =
         device.HasBrokenParallelShaderCompiling()
             ? 1
             : std::min(cpu_threads, std::max<size_t>(std::thread::hardware_concurrency() / 2, 2));
+    size_t boot_workers = cpu_threads;
+#ifdef _WIN32
+    // Opt-in Claw profile; preserve upstream behaviour on other hardware.
+    const char* claw_profile = std::getenv("LICHII_CLAW_PROFILE");
+    if (device.GetDriverID() == VK_DRIVER_ID_INTEL_PROPRIETARY_WINDOWS &&
+        claw_profile != nullptr &&
+        (std::strcmp(claw_profile, "balanced") == 0 ||
+         std::strcmp(claw_profile, "light") == 0)) {
+        const bool light = std::strcmp(claw_profile, "light") == 0;
+        const auto worker_count = [](const char* name, size_t fallback, size_t ceiling) {
+            const char* value = std::getenv(name);
+            if (value != nullptr) {
+                size_t parsed{};
+                const char* end = value + std::strlen(value);
+                const auto result = std::from_chars(value, end, parsed);
+                if (result.ec == std::errc{} && result.ptr == end && parsed > 0) {
+                    return std::min(parsed, ceiling);
+                }
+            }
+            return std::min(fallback, ceiling);
+        };
+        const size_t ceiling = std::max<size_t>(1, cpu_threads);
+        cpu_threads = worker_count("LICHII_CLAW_CPU_WORKERS", light ? 3 : 4, ceiling);
+        driver_threads = device.HasBrokenParallelShaderCompiling()
+            ? 1 : worker_count("LICHII_CLAW_DRIVER_WORKERS", light ? 1 : 2, cpu_threads);
+        boot_workers = worker_count("LICHII_CLAW_BOOT_WORKERS", light ? 4 : 6, ceiling);
+    }
+#endif
     // Before the game starts, the boot builds get a driver worker per CPU worker: AMD's Windows
     // driver compiled OoT's 4,208 cached pipelines in 53.2 s on 16 threads and 36.9 s on 31
     // (Ryzen 9 9950X3D). Port of conongnang/Lichii f6612f5a6; lichii-arc keeps it off unless
@@ -1498,7 +1526,7 @@ PipelineCache::PipelineCache(Tegra::MaxwellDeviceMemoryManager& device_memory_,
         .cpu_threads = cpu_threads,
         .driver_threads = device.IsAmdLegacyGcn() ? std::min<size_t>(driver_threads, 2)
                                                   : driver_threads,
-        .boost_driver_threads = boot_boost && !limited ? cpu_threads : 0,
+        .boost_driver_threads = boot_boost && !limited ? boot_workers : 0,
         .name = "VkShader",
     });
     // lichii-arc: off unless LICHII_ASYNC_TRANSLATE=1 (port of conongnang/Lichii ce43cb4c62).
